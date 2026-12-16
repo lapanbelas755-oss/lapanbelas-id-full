@@ -340,6 +340,31 @@ function getMailerForOrder(order) {
   };
 }
 
+// Helper pengiriman email dengan otomatis fallback ke transporter cadangan bila SMTP utama gagal (mis. BadCredentials)
+async function sendMailWithFallback(primaryMailer, mailOptions) {
+  try {
+    const info = await primaryMailer.transporter.sendMail(mailOptions);
+    return { info, usedFallback: false, fromEmail: primaryMailer.fromEmail };
+  } catch (primaryErr) {
+    const useStudioAsFallback = primaryMailer.transporter !== transporterStudio;
+    const fallbackTransporter = useStudioAsFallback ? transporterStudio : transporter;
+    const fallbackEmail = useStudioAsFallback ? process.env.EMAIL_STUDIO_USER : process.env.EMAIL_USER;
+    const fallbackPass = useStudioAsFallback ? process.env.EMAIL_STUDIO_PASS : process.env.EMAIL_PASS;
+
+    if (fallbackEmail && fallbackPass && fallbackEmail !== primaryMailer.fromEmail) {
+      console.warn(`[Email] Primary SMTP (${primaryMailer.fromEmail}) failed: ${primaryErr.message}. Retrying via fallback (${fallbackEmail})...`);
+      const fallbackOptions = {
+        ...mailOptions,
+        from: `"${primaryMailer.senderName || 'Lapanbelas.id'}" <${fallbackEmail}>`
+      };
+      const info = await fallbackTransporter.sendMail(fallbackOptions);
+      console.log(`[Email] Fallback SMTP (${fallbackEmail}) succeeded for ${mailOptions.to}`);
+      return { info, usedFallback: true, fromEmail: fallbackEmail };
+    }
+    throw primaryErr;
+  }
+}
+
 // Logo attachment helper for Nodemailer CID embedding
 function getEmailLogoAttachment() {
   const logoPath = path.join(__dirname, 'email-logo.png');
@@ -2622,12 +2647,14 @@ async function sendWhatsAppNotification(receiver, message, mediaUrl = null) {
  */
 async function sendInvoiceEmail(type, order) {
   const customerEmail = sanitizeEmail(order.client_email || order.customer_email);
-  if (!customerEmail) {
-    throw new Error('Alamat email klien kosong. Mohon lengkapi email klien di data appointment.');
-  }
+  const clientPhone = order.client_phone || order.phone || order.customer_phone;
+  const hasValidEmail = Boolean(customerEmail && isValidEmailFormat(customerEmail));
 
-  if (!isValidEmailFormat(customerEmail)) {
-    throw new Error(`Format alamat email klien tidak valid: "${customerEmail}". Mohon cek kemungkinan salah ketik (typo).`);
+  if (!hasValidEmail && !clientPhone) {
+    if (!customerEmail) {
+      throw new Error('Alamat email dan nomor WhatsApp klien kosong. Mohon lengkapi data appointment.');
+    }
+    throw new Error(`Format alamat email klien tidak valid: "${customerEmail}" dan nomor WhatsApp kosong.`);
   }
 
   // Explicitly sync order.status to ensure PDF generation shows the matching state badge
@@ -2828,62 +2855,86 @@ async function sendInvoiceEmail(type, order) {
     `;
   }
 
-  const mailOptions = {
-    from: `"${mailer.senderName || brandTitle}" <${mailer.fromEmail}>`,
-    to: customerEmail,
-    subject: subject,
-    html: htmlBody,
-    attachments: [...getEmailLogoAttachment()]
-  };
+  let emailSent = false;
+  let usedFallback = false;
+  let emailError = null;
 
-  if (type === 'sudah_dp' || type === 'menunggu_dp' || type === 'lunas' || type === 'reminder_pelunasan') {
-    try {
-      const pdfBuffer = await generateInvoicePDF(order);
-      if (pdfBuffer) {
-        mailOptions.attachments.push({
-          filename: `invoice-${orderId}.pdf`,
-          content: pdfBuffer
-        });
-      }
-    } catch (pdfErr) {
-      console.error('[PDF Generation Error]', pdfErr);
-    }
-  }
-
-  await mailer.transporter.sendMail(mailOptions);
-  console.log(`[Email] Sent ${type} email to ${customerEmail}`);
-
-  // Send WhatsApp Notification in parallel
-  const clientPhone = order.client_phone || order.phone || order.customer_phone;
-  if (clientPhone) {
-    let waMsg = '';
-    const invoiceWaVars = {
-      nama_klien: order.client_name || 'Pelanggan',
-      order_id: orderId,
-      paket: pkgName,
-      total,
-      dp,
-      sisa: remaining,
-      link_portal: 'https://app.lapanbelas.id',
-      sandi_login: order.client_password || ''
+  if (hasValidEmail) {
+    const mailOptions = {
+      from: `"${mailer.senderName || brandTitle}" <${mailer.fromEmail}>`,
+      to: customerEmail,
+      subject: subject,
+      html: htmlBody,
+      attachments: [...getEmailLogoAttachment()]
     };
-    if (type === 'menunggu_dp' || type === 'sudah_dp' || type === 'lunas' || type === 'reminder_pelunasan') {
-      waMsg = await waTemplateService.buildWaMessage(type, invoiceWaVars);
+
+    if (type === 'sudah_dp' || type === 'menunggu_dp' || type === 'lunas' || type === 'reminder_pelunasan') {
+      try {
+        const pdfBuffer = await generateInvoicePDF(order);
+        if (pdfBuffer) {
+          mailOptions.attachments.push({
+            filename: `invoice-${orderId}.pdf`,
+            content: pdfBuffer
+          });
+        }
+      } catch (pdfErr) {
+        console.error('[PDF Generation Error]', pdfErr);
+      }
     }
 
-    if (waMsg) {
-      // Kirimi.id will download this URL on the fly, consuming 0 bytes of our Supabase storage!
-      let mediaUrl = null;
-      if (type === 'sudah_dp' || type === 'menunggu_dp' || type === 'lunas' || type === 'reminder_pelunasan') {
-        const baseUrl = process.env.APP_URL || 'https://app.lapanbelas.id';
-        mediaUrl = `${baseUrl}/api/public/invoice/${orderId}.pdf`;
+    try {
+      const sendRes = await sendMailWithFallback(mailer, mailOptions);
+      emailSent = true;
+      usedFallback = Boolean(sendRes.usedFallback);
+      console.log(`[Email] Sent ${type} email to ${customerEmail}${usedFallback ? ` (via fallback ${sendRes.fromEmail})` : ''}`);
+    } catch (err) {
+      emailError = err.message;
+      console.error(`[Email] Failed to send ${type} email to ${customerEmail}:`, err.message);
+    }
+  } else {
+    emailError = customerEmail ? `Format email tidak valid: "${customerEmail}"` : 'Email klien kosong';
+    console.warn(`[Email] Skipping email for #${orderId}: ${emailError}`);
+  }
+
+  // Send WhatsApp Notification (terisolasi agar tetap terkirim walau email gagal)
+  let waSent = false;
+  if (clientPhone) {
+    try {
+      let waMsg = '';
+      const invoiceWaVars = {
+        nama_klien: order.client_name || 'Pelanggan',
+        order_id: orderId,
+        paket: pkgName,
+        total,
+        dp,
+        sisa: remaining,
+        link_portal: 'https://app.lapanbelas.id',
+        sandi_login: order.client_password || ''
+      };
+      if (type === 'menunggu_dp' || type === 'sudah_dp' || type === 'lunas' || type === 'reminder_pelunasan') {
+        waMsg = await waTemplateService.buildWaMessage(type, invoiceWaVars);
       }
 
-      sendWhatsAppNotification(clientPhone, waMsg, mediaUrl).catch(err => {
-        console.error('[WhatsApp] Parallel invoice notification failed:', err);
-      });
+      if (waMsg) {
+        // Kirimi.id will download this URL on the fly, consuming 0 bytes of our Supabase storage!
+        let mediaUrl = null;
+        if (type === 'sudah_dp' || type === 'menunggu_dp' || type === 'lunas' || type === 'reminder_pelunasan') {
+          const baseUrl = process.env.APP_URL || 'https://app.lapanbelas.id';
+          mediaUrl = `${baseUrl}/api/public/invoice/${orderId}.pdf`;
+        }
+
+        waSent = Boolean(await sendWhatsAppNotification(clientPhone, waMsg, mediaUrl));
+      }
+    } catch (err) {
+      console.error('[WhatsApp] Invoice notification failed:', err);
     }
   }
+
+  if (!emailSent && !waSent) {
+    throw new Error(emailError || 'Gagal mengirim invoice via Email maupun WhatsApp.');
+  }
+
+  return { emailSent, waSent, usedFallback, emailError };
 }
 
 /**
@@ -3283,7 +3334,7 @@ async function sendProgressEmail(status, order) {
 
   if (customerEmail && isValidEmailFormat(customerEmail)) {
     try {
-      await mailer.transporter.sendMail({
+      await sendMailWithFallback(mailer, {
         from: `"${mailer.senderName || 'Lapanbelas.id'}" <${mailer.fromEmail}>`,
         to: customerEmail,
         subject: subject,
@@ -3586,13 +3637,17 @@ async function sendAnniversaryGreeting(order, yearsPassed) {
     attachments: [...getEmailLogoAttachment()]
   };
 
-  try {
-    if (customerEmail) {
-      await mailer.transporter.sendMail(mailOptions);
+  if (customerEmail) {
+    try {
+      await sendMailWithFallback(mailer, mailOptions);
       console.log(`[Email] Sent Anniversary email to ${customerEmail}`);
+    } catch (err) {
+      console.error('[Anniversary System] Failed to send anniversary email:', err.message);
     }
+  }
 
-    if (clientPhone) {
+  if (clientPhone) {
+    try {
       const waMsg = await waTemplateService.buildWaMessage('anniversary', {
         nama_klien: clientName,
         order_id: order.id || '',
@@ -3601,9 +3656,9 @@ async function sendAnniversaryGreeting(order, yearsPassed) {
       });
 
       await sendWhatsAppNotification(clientPhone, waMsg);
+    } catch (err) {
+      console.error('[Anniversary System] Failed to send anniversary WhatsApp:', err.message);
     }
-  } catch (err) {
-    console.error('[Anniversary System] Failed to send anniversary greeting:', err);
   }
 }
 
@@ -3825,8 +3880,8 @@ app.post('/api/send-invoice-email', verifyInvoiceEmailAuth, async (req, res) => 
       }
     }
 
-    await sendInvoiceEmail(type, orderToUse);
-    res.json({ success: true });
+    const result = await sendInvoiceEmail(type, orderToUse);
+    res.json({ success: true, ...result });
   } catch (error) {
     console.error('[Email] Failed to send email via API:', error);
     res.status(500).json({ error: error.message });
