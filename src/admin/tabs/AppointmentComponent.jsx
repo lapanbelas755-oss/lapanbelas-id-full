@@ -436,6 +436,7 @@ function AppointmentComponent({ onShowToast, initialFilter, session, mode, onNav
                         division: division,
                         divisions: divisions,
                         drive_link: a.drive_link || '',
+                        createdAt: a.created_at || null,
                         progressStatus: progressStatus,
                         hasAlbumReady: hasAlbumReady,
                         hasHandover: hasHandover
@@ -1420,7 +1421,7 @@ function AppointmentComponent({ onShowToast, initialFilter, session, mode, onNav
             client_email: apt.email || '-',
             client_phone: apt.phone || '-',
             client_address: apt.address || '-',
-            date: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+            date: (apt.createdAt ? new Date(apt.createdAt) : new Date()).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
             status: apt.status,
             pkg: {
                 title: apt.pkg,
